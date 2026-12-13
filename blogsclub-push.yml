@@ -1,0 +1,565 @@
+# BlogsClub 主动推送（单文件版，可直接复制到任意 Astro 博客）
+#
+# 用法：
+#   1. 仓库 Settings → Secrets and variables → Actions 添加两个 Secret：
+#        BLOGSCLUB_PUSH_ID、BLOGSCLUB_PUSH_KEY
+#   2. 直接改下面「配置」块，保存即可
+#   3. 往 main 推新文章/说说时自动推送；也可在 Actions 页面手动触发（可补推、可演练）
+name: BlogsClub 推送
+
+# ============================================================
+# 配置（改这里就够了，下面的引擎不用动）
+# ============================================================
+env:
+  # 博客首页地址（不要带结尾斜杠）
+  BLOGSCLUB_SITE: https://upxuu.com
+
+  # frontmatter 里没写时区的时间，按这个时区解释
+  BLOGSCLUB_TIMEZONE: '+08:00'
+
+  # 单次请求最多几篇（接口上限 10）
+  BLOGSCLUB_BATCH_SIZE: '10'
+
+  # 一天最多推几篇（接口配额 50）
+  BLOGSCLUB_DAILY_QUOTA: '50'
+
+  # 要推送的内容集合（JSON 数组）。每项可用的键：
+  #   name                集合名，只在日志里用
+  #   path                内容目录 glob，如 'src/content/posts/**/*.md'
+  #   urlPath             文章链接模板，{slug} 会替换成 slug
+  #   titleField          标题字段名（默认 title）
+  #   descriptionField    摘要字段名（默认 description）
+  #   dateFields          时间字段名，按顺序取第一个有值的（默认 published、date）
+  #   slugStrategy        frontmatter（默认）| astro | filename
+  #                         frontmatter：优先 frontmatter 的 slug，没有就按 Astro 规则处理文件名
+  #                         astro：始终按 Astro 规则（github-slugger）处理文件名
+  #                         filename：文件名原样，不做任何转换
+  #   titlePrefix         标题前缀，如「说说」
+  #   titleFallback       没标题时用什么：'body' 取正文开头，或直接写兜底标题
+  #   descriptionFallback 没摘要时用什么：'body' 取正文开头（默认）
+  BLOGSCLUB_COLLECTIONS: |
+    [
+      {
+        "name": "posts",
+        "path": "src/content/posts/**/*.md",
+        "urlPath": "/posts/{slug}/",
+        "dateFields": ["published", "date"]
+      },
+      {
+        "name": "talks",
+        "path": "src/content/talks/**/*.md",
+        "urlPath": "/talk/{slug}/",
+        "dateFields": ["date", "published"],
+        "titlePrefix": "「说说」",
+        "titleFallback": "body",
+        "descriptionFallback": "body"
+      }
+    ]
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/content/**'
+  workflow_dispatch:
+    inputs:
+      backfill:
+        description: '补推最近 N 篇（0 = 只推本次新增）'
+        required: false
+        default: '0'
+      dry_run:
+        description: '演练：只打印不发送'
+        type: boolean
+        default: false
+
+concurrency:
+  group: blogsclub-push
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # 可选：装上依赖后 slug 与 Astro 完全一致（github-slugger）；装不上也能跑，脚本有近似实现
+      - name: 安装依赖（可选）
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            corepack enable && pnpm install --frozen-lockfile --ignore-scripts || true
+          elif [ -f package-lock.json ]; then
+            npm ci --ignore-scripts || true
+          fi
+
+      - name: 推送到 BlogsClub
+        env:
+          BLOGSCLUB_PUSH_ID: ${{ secrets.BLOGSCLUB_PUSH_ID }}
+          BLOGSCLUB_PUSH_KEY: ${{ secrets.BLOGSCLUB_PUSH_KEY }}
+          BLOGSCLUB_BEFORE: ${{ github.event.before }}
+          BLOGSCLUB_HEAD: ${{ github.sha }}
+          BLOGSCLUB_BACKFILL: ${{ inputs.backfill }}
+          BLOGSCLUB_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          node --input-type=module - <<'EOF'
+          #!/usr/bin/env node
+          /**
+           * BlogsClub 主动推送（BC-PUSH-V2 签名）
+           *
+           * 零依赖、适用于任意 Astro 博客。配置就在下面的 CONFIG 里，改完保存即可。
+           *   - 扫描内容集合里的 Markdown（文章 / 说说 / 任意集合）
+           *   - 只推送「新增」文件（git diff --diff-filter=A），也支持补推最近 N 篇
+           *   - PushID / PushKey 只从环境变量读取，绝不写进仓库
+           */
+
+          import { createHash, createHmac, randomBytes } from 'node:crypto';
+          import { execFileSync } from 'node:child_process';
+          import { existsSync, readFileSync } from 'node:fs';
+          import { join } from 'node:path';
+
+          /* ------------------------------------------------------------------ 配置 */
+          /*  ↓↓↓ 只需要改这里 ↓↓↓                                                   */
+
+          const CONFIG = {
+            // 博客首页地址（不要带结尾斜杠）
+            site: 'https://upxuu.com',
+
+            // frontmatter 里没写时区的时间，按这个时区解释
+            timezone: '+08:00',
+
+            // 单次请求最多几篇（接口上限 10）
+            batchSize: 10,
+
+            // 一天最多推几篇（接口配额 50）
+            dailyQuota: 50,
+
+            // 失败重试次数
+            retries: 3,
+
+            // 内容集合在文件顶部的 BLOGSCLUB_COLLECTIONS 里配置
+            collections: [],
+          };
+
+          /*  ↑↑↑ 只需要改上面 ↑↑↑                                                   */
+
+          // 集合里没写的字段用这些默认值
+          const COLLECTION_DEFAULTS = {
+            titleField: 'title',
+            descriptionField: 'description',
+            dateFields: ['published', 'date'],
+            slugField: 'slug',
+            slugStrategy: 'frontmatter',
+            titlePrefix: '',
+            titleFallback: '无标题文章',
+            descriptionFallback: 'body',
+          };
+
+          function loadConfig() {
+            const env = process.env;
+            const collections = env.BLOGSCLUB_COLLECTIONS ? JSON.parse(env.BLOGSCLUB_COLLECTIONS) : CONFIG.collections;
+            const cfg = {
+              ...CONFIG,
+              collections: (collections || []).map((c) => ({ ...COLLECTION_DEFAULTS, ...c })),
+            };
+            if (env.BLOGSCLUB_SITE) cfg.site = env.BLOGSCLUB_SITE;
+            if (env.BLOGSCLUB_TIMEZONE) cfg.timezone = env.BLOGSCLUB_TIMEZONE;
+            if (env.BLOGSCLUB_BATCH_SIZE) cfg.batchSize = Number(env.BLOGSCLUB_BATCH_SIZE) || cfg.batchSize;
+            if (env.BLOGSCLUB_DAILY_QUOTA) cfg.dailyQuota = Number(env.BLOGSCLUB_DAILY_QUOTA) || cfg.dailyQuota;
+            cfg.site = String(cfg.site).replace(/\/$/, '');
+            return cfg;
+          }
+
+          /* ------------------------------------------------------------------ 小工具 */
+
+          const log = (...args) => console.log('[blogsclub]', ...args);
+          const warn = (...args) => console.warn('[blogsclub] ⚠️', ...args);
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+          function toPosix(p) {
+            return p.split('\\').join('/');
+          }
+
+          function truncate(str, max) {
+            const s = String(str ?? '').trim();
+            return s.length > max ? s.slice(0, max) : s;
+          }
+
+          /** 极简 glob：支持 **、*、?、{a,b} */
+          function globToRegExp(glob) {
+            let re = '';
+            for (let i = 0; i < glob.length; i++) {
+              const c = glob[i];
+              if (c === '*') {
+                if (glob[i + 1] === '*') {
+                  i++;
+                  if (glob[i + 1] === '/') {
+                    i++;
+                    re += '(?:.*/)?';
+                  } else {
+                    re += '.*';
+                  }
+                } else {
+                  re += '[^/]*';
+                }
+              } else if (c === '?') {
+                re += '[^/]';
+              } else if (c === '{') {
+                const end = glob.indexOf('}', i);
+                if (end === -1) {
+                  re += '\\{';
+                } else {
+                  const alts = glob.slice(i + 1, end).split(',').map((s) => s.replace(/[.+^${}()|[\]\\]/g, '\\$&'));
+                  re += `(?:${alts.join('|')})`;
+                  i = end;
+                }
+              } else {
+                re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+              }
+            }
+            return new RegExp(`^${re}$`);
+          }
+
+          /** glob 里第一个通配符之前的目录，作为集合根目录（slug 相对它计算） */
+          function baseDirOf(glob) {
+            const idx = glob.search(/[*?{]/);
+            const prefix = idx === -1 ? glob : glob.slice(0, idx);
+            const cut = prefix.lastIndexOf('/');
+            return cut === -1 ? '' : prefix.slice(0, cut);
+          }
+
+          function git(args) {
+            return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
+              .split('\n')
+              .map((s) => s.trim())
+              .filter(Boolean);
+          }
+
+          /* ------------------------------------------------------------------ frontmatter */
+
+          function parseFrontmatter(raw) {
+            const text = String(raw).replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+            if (!text.startsWith('---')) return { data: {}, body: text };
+            const end = text.indexOf('\n---', 3);
+            if (end === -1) return { data: {}, body: text };
+
+            const head = text.slice(text.indexOf('\n') + 1, end);
+            const body = text.slice(end + 4).replace(/^\n/, '');
+            const data = {};
+            const lines = head.split('\n');
+
+            for (let i = 0; i < lines.length; i++) {
+              const m = lines[i].match(/^([A-Za-z_][\w.-]*)\s*:\s*(.*)$/);
+              if (!m) continue;
+              const key = m[1];
+              let value = m[2].trim();
+
+              if (/^[|>][-+]?$/.test(value)) {
+                // 块标量：收集后续缩进行
+                const block = [];
+                while (i + 1 < lines.length && /^\s+\S/.test(lines[i + 1])) {
+                  block.push(lines[++i].replace(/^\s{1,2}/, ''));
+                }
+                value = block.join(value.startsWith('>') ? ' ' : '\n').trim();
+              } else if (value.length > 1 && value.startsWith('"') && value.endsWith('"')) {
+                value = value.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+              } else if (value.length > 1 && value.startsWith("'") && value.endsWith("'")) {
+                value = value.slice(1, -1).replace(/''/g, "'");
+              } else if (value.startsWith('[')) {
+                // 数组字段（tags / keywords）不参与推送
+                continue;
+              } else {
+                value = value.replace(/\s+#.*$/, '').trim();
+              }
+              data[key] = value;
+            }
+            return { data, body };
+          }
+
+          function stripMarkdown(md) {
+            return String(md || '')
+              .replace(/```[\s\S]*?```/g, ' ')
+              .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+              .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+              .replace(/<[^>]+>/g, ' ')
+              .replace(/^\s{0,3}>\s?.*$/gm, ' ')
+              .replace(/[#*`_~>|]/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+          }
+
+          /* ------------------------------------------------------------------ 时间 */
+
+          function parseDate(value, timezone) {
+            if (!value) return null;
+            const s = String(value).trim();
+            const naive = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$/);
+            if (naive) {
+              const [, y, mo, d, hh = '00', mm = '00', ss = '00'] = naive;
+              const iso = `${y}-${mo}-${d}T${hh}:${mm}:${ss}${timezone}`;
+              const date = new Date(iso);
+              return Number.isNaN(date.getTime()) ? null : { date, iso };
+            }
+            const date = new Date(s);
+            if (Number.isNaN(date.getTime())) return null;
+            return { date, iso: date.toISOString() };
+          }
+
+          /* ------------------------------------------------------------------ slug */
+
+          let githubSlug = null;
+          try {
+            const mod = await import('github-slugger');
+            githubSlug = mod.slug || mod.default?.slug || null;
+          } catch {
+            githubSlug = null;
+          }
+
+          /** 没装 github-slugger 时的近似实现（常见中文/空格/标点场景足够） */
+          function fallbackSlug(segment) {
+            return segment
+              .toLowerCase()
+              .replace(/\s/g, '-')
+              .replace(/[^\p{L}\p{N}_-]+/gu, '');
+          }
+
+          function astroSlug(relativePath) {
+            const segments = relativePath.replace(/\.(md|mdx)$/i, '').split('/');
+            const slug = segments.map((seg) => (githubSlug ? githubSlug(seg) : fallbackSlug(seg))).join('/');
+            return slug.replace(/\/index$/, '');
+          }
+
+          function resolveSlug(collection, data, relativePath) {
+            const strategy = collection.slugStrategy || 'frontmatter';
+            if (strategy === 'filename') return relativePath.replace(/\.(md|mdx)$/i, '');
+            if (strategy === 'astro') return astroSlug(relativePath);
+
+            const raw = data[collection.slugField];
+            if (typeof raw === 'string' && raw.trim()) {
+              let slug = raw.trim();
+              if (slug.includes('%')) {
+                try {
+                  slug = decodeURIComponent(slug);
+                } catch {
+                  /* 保留原值 */
+                }
+              }
+              return slug;
+            }
+            return astroSlug(relativePath);
+          }
+
+          /* ------------------------------------------------------------------ 组装文章 */
+
+          function buildArticle(collection, file, cfg) {
+            const raw = readFileSync(join(process.cwd(), file), 'utf8');
+            const { data, body } = parseFrontmatter(raw);
+
+            const baseDir = collection.baseDir ?? baseDirOf(collection.path);
+            const relativePath = toPosix(file).slice(baseDir.length).replace(/^\//, '');
+            const slug = resolveSlug(collection, data, relativePath);
+            if (!slug) return { skip: '无法解析 slug' };
+
+            const plain = stripMarkdown(body);
+
+            let title = data[collection.titleField];
+            if (!title) {
+              title = collection.titleFallback === 'body' ? plain.slice(0, 20) || '无标题' : collection.titleFallback;
+            }
+            title = truncate(`${collection.titlePrefix || ''}${title}`, 200);
+
+            let description = data[collection.descriptionField];
+            if (!description) {
+              description = collection.descriptionFallback === 'body' ? plain : '';
+            }
+            description = truncate(description, 200);
+
+            const rawDate = collection.dateFields.map((f) => data[f]).find(Boolean);
+            const parsed = parseDate(rawDate, cfg.timezone);
+            if (parsed && parsed.date.getTime() > Date.now() + 5 * 60 * 1000) {
+              return { skip: `发布时间在未来（${parsed.iso}）` };
+            }
+
+            const path = collection.urlPath
+              .replace(/\{slug\}/g, slug.split('/').map(encodeURIComponent).join('/'))
+              .replace(/\{collection\}/g, collection.name);
+            const link = cfg.site + (path.startsWith('/') ? path : `/${path}`);
+
+            const article = { title, link };
+            if (description) article.description = description;
+            if (parsed) article.date = parsed.iso;
+            return { article, sortTime: parsed ? parsed.date.getTime() : 0, file };
+          }
+
+          /* ------------------------------------------------------------------ 推送 */
+
+          function signRequest(pushId, pushKey, method, body) {
+            const timestamp = String(Math.floor(Date.now() / 1000));
+            const nonce = randomBytes(16).toString('hex');
+            const bodyHash = createHash('sha256').update(body, 'utf8').digest('hex');
+            const signing = ['BC-PUSH-V2', pushId, timestamp, nonce, method, bodyHash].join('\n');
+            const signature = createHmac('sha256', pushKey).update(signing, 'utf8').digest('hex');
+            return `Bearer ${pushId}.${timestamp}.${nonce}.${signature}`;
+          }
+
+          async function postBatch(articles, cfg, secrets) {
+            const body = JSON.stringify({ articles });
+            let lastError = '未知错误';
+
+            for (let attempt = 1; attempt <= cfg.retries; attempt++) {
+              try {
+                const res = await fetch(cfg.endpoint, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: signRequest(secrets.id, secrets.key, 'POST', body),
+                  },
+                  body,
+                });
+                const text = await res.text();
+                if (res.ok) return { ok: true, status: res.status, text };
+                lastError = `HTTP ${res.status} ${truncate(text, 200)}`;
+                // 4xx（除 429）是签名/参数问题，重试也没用
+                if (res.status >= 400 && res.status < 500 && res.status !== 429) break;
+              } catch (err) {
+                lastError = err.message;
+              }
+              if (attempt < cfg.retries) await sleep(attempt * 2000);
+            }
+            return { ok: false, status: 0, text: lastError };
+          }
+
+          /* ------------------------------------------------------------------ 主流程 */
+
+          function collectFiles(cfg) {
+            const explicit = (process.env.BLOGSCLUB_FILES || '').split(',').map((s) => s.trim()).filter(Boolean);
+            if (explicit.length) return { files: explicit, mode: '指定文件' };
+
+            const backfill = Number(process.env.BLOGSCLUB_BACKFILL || 0);
+            if (backfill > 0) {
+              return { files: git(['ls-files']), mode: `补推最近 ${backfill} 篇` };
+            }
+
+            const head = process.env.BLOGSCLUB_HEAD || 'HEAD';
+            let before = process.env.BLOGSCLUB_BEFORE || '';
+            if (!before || /^0+$/.test(before)) before = `${head}~1`;
+            let files = [];
+            try {
+              files = git(['diff', '--name-only', '--diff-filter=A', before, head]);
+            } catch (err) {
+              warn(`git diff 失败（${err.message.split('\n')[0]}），本次不推送`);
+            }
+            return { files, mode: `本次新增（${before.slice(0, 7)}..${head.slice(0, 7)}）` };
+          }
+
+          async function main() {
+            const cfg = loadConfig();
+            const dryRun = /^(1|true|yes)$/i.test(process.env.BLOGSCLUB_DRY_RUN || '');
+            const secrets = { id: process.env.BLOGSCLUB_PUSH_ID || '', key: process.env.BLOGSCLUB_PUSH_KEY || '' };
+
+            const { files, mode } = collectFiles(cfg);
+            const matchers = cfg.collections.map((c) => ({ c, re: globToRegExp(toPosix(c.path)) }));
+
+            const picked = [];
+            for (const file of files) {
+              const posix = toPosix(file);
+              const hit = matchers.find(({ re }) => re.test(posix));
+              if (hit) picked.push({ collection: hit.c, file: posix });
+            }
+
+            log(`模式：${mode}｜命中 ${picked.length} 个内容文件`);
+            if (!picked.length) {
+              log('没有需要推送的内容，结束。');
+              return;
+            }
+
+            const built = [];
+            for (const { collection, file } of picked) {
+              try {
+                const result = buildArticle(collection, file, cfg);
+                if (result.skip) warn(`跳过 ${file}：${result.skip}`);
+                else built.push(result);
+              } catch (err) {
+                warn(`跳过 ${file}：${err.message}`);
+              }
+            }
+
+            // 去重（同一链接只推一次），新的在前
+            const seen = new Set();
+            const articles = built
+              .sort((a, b) => b.sortTime - a.sortTime)
+              .filter(({ article }) => (seen.has(article.link) ? false : (seen.add(article.link), true)));
+
+            const backfill = Number(process.env.BLOGSCLUB_BACKFILL || 0);
+            const max = Number(process.env.BLOGSCLUB_MAX_ARTICLES || 0) || cfg.dailyQuota;
+            let queue = articles;
+            if (backfill > 0) queue = queue.slice(0, backfill);
+            if (queue.length > max) {
+              warn(`共 ${queue.length} 篇，超过本次上限 ${max}，只推最新的 ${max} 篇`);
+              queue = queue.slice(0, max);
+            }
+
+            log(`准备推送 ${queue.length} 篇：`);
+            queue.forEach(({ article, file }) => log(`  · ${article.title} → ${article.link}（${file}）`));
+
+            if (!queue.length) {
+              log('没有可推送的内容，结束。');
+              return;
+            }
+
+            if (dryRun) {
+              log('DRY RUN：只打印不发送。请求体示例：');
+              console.log(JSON.stringify({ articles: queue.slice(0, cfg.batchSize).map((x) => x.article) }, null, 2));
+              return;
+            }
+
+            if (!secrets.id || !secrets.key) {
+              throw new Error('缺少 BLOGSCLUB_PUSH_ID / BLOGSCLUB_PUSH_KEY 环境变量（本地验证可加 BLOGSCLUB_DRY_RUN=true）');
+            }
+
+            let failed = 0;
+            for (let i = 0; i < queue.length; i += cfg.batchSize) {
+              const batch = queue.slice(i, i + cfg.batchSize).map((x) => x.article);
+              const res = await postBatch(batch, cfg, secrets);
+              const range = `${i + 1}-${i + batch.length}`;
+              if (res.ok) {
+                log(`批次 ${range} 成功：${truncate(res.text, 160)}`);
+              } else {
+                failed += batch.length;
+                warn(`批次 ${range} 失败：${res.text}`);
+              }
+            }
+
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              const lines = [
+                '### BlogsClub 推送',
+                '',
+                `- 模式：${mode}`,
+                `- 推送：${queue.length - failed}/${queue.length} 篇`,
+                '',
+                ...queue.map(({ article }) => `- [${article.title}](${article.link})`),
+              ];
+              try {
+                const { appendFileSync } = await import('node:fs');
+                appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.join('\n')}\n`);
+              } catch {
+                /* 摘要写不了不影响推送结果 */
+              }
+            }
+
+            if (failed) throw new Error(`有 ${failed} 篇推送失败`);
+            log('全部推送完成。');
+          }
+
+          main().catch((err) => {
+            console.error('[blogsclub] ❌', err.message);
+            process.exit(1);
+          });
+          EOF
