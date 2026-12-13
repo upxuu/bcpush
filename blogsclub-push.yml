@@ -144,6 +144,9 @@ jobs:
             // 失败重试次数
             retries: 3,
 
+            // BlogsClub 推送接口（一般不用改）
+            endpoint: 'https://www.blogsclub.org/openPush',
+
             // 内容集合在文件顶部的 BLOGSCLUB_COLLECTIONS 里配置
             collections: [],
           };
@@ -173,6 +176,7 @@ jobs:
             if (env.BLOGSCLUB_TIMEZONE) cfg.timezone = env.BLOGSCLUB_TIMEZONE;
             if (env.BLOGSCLUB_BATCH_SIZE) cfg.batchSize = Number(env.BLOGSCLUB_BATCH_SIZE) || cfg.batchSize;
             if (env.BLOGSCLUB_DAILY_QUOTA) cfg.dailyQuota = Number(env.BLOGSCLUB_DAILY_QUOTA) || cfg.dailyQuota;
+            if (env.BLOGSCLUB_ENDPOINT) cfg.endpoint = env.BLOGSCLUB_ENDPOINT;
             cfg.site = String(cfg.site).replace(/\/$/, '');
             return cfg;
           }
