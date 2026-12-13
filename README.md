@@ -2,8 +2,6 @@
 
 一个工作流文件，把 Astro 博客的新文章和说说自动推送到 [BlogsClub](https://www.blogsclub.org/)。
 
-> 非官方插件，与 BlogsClub 无隶属关系。
-
 ## 特性
 
 - **单文件**：配置在文件顶部，复制到 `.github/workflows/` 就能用，不需要额外的脚本或依赖
